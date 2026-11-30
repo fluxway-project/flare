@@ -17,6 +17,7 @@ from fluxway.profiler.config import ProfilerConfig
 from sparse_embedding.checkpoint import PartitionSpec
 
 from flare.data.pipeline.consumption.bootstrap.factory import STANDARD_SOURCE_FACTORY
+from flare.jax.training.precision import PrecisionPolicy
 from flare.runtime.fluxway.resources.resolution import ResourceProfiles
 from recipes.recsys.ranking.benchmark.config import (
     RankingThroughputBenchmarkConfigBase,
@@ -136,6 +137,7 @@ async def run_recsys_throughput_benchmark(
         resource_profiles=benchmark_profiles,
         sparse_partition_assignment_spec=PartitionSpec.modulo(),
         key_dtype="uint64",
+        precision=PrecisionPolicy.FP32,
     )
 
     resources = common.resources

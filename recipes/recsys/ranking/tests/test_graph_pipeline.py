@@ -6,7 +6,7 @@ import pytest
 from flax import nnx
 from fluxway.common.types.checkpoint import CheckpointRetentionPolicy
 from fluxway.control_plane.graph.functional import FunctionalGraph
-from sparse_embedding.checkpoint import PartitionSpec
+from sparse_embedding.checkpoint import DTypeCastPolicy, PartitionSpec, RestorePlan
 
 from flare.data.pipeline.consumption.bootstrap.factory import STANDARD_SOURCE_FACTORY
 from flare.data.schema.feature_catalog import (
@@ -18,7 +18,7 @@ from flare.data.schema.feature_catalog import (
 from flare.jax.layers.state import NnxModelDefinition
 from flare.jax.training.nnx.state import NnxTrainingStateDefinition
 from flare.jax.training.precision import PrecisionPolicy
-from flare.mesh import build_1d_device_mesh
+from flare.mesh import build_1d_device_mesh, build_sparse_partition_mappings
 from flare.training.components.sparse_table.contracts import SparseOptimizerConfig
 from flare.training.execution import TrainingExecutionPlan
 from recipes.recsys.ranking.graph.bindings import (
@@ -37,6 +37,7 @@ from recipes.recsys.ranking.task import RankingTask
 from recipes.recsys.ranking.topology import (
     assemble_ranking_evaluation_graph,
     assemble_ranking_training_graph,
+    bind_sparse_checkpoint_restore_options,
 )
 
 
@@ -48,7 +49,16 @@ class Model(nnx.Module):
         return {"logits": jnp.sum(inputs["entity_dim_2"], axis=1) @ self.weight}
 
 
-def assert_native_graph_assembly(tmp_path, mode, label, group, config_factory):
+def assert_native_graph_assembly(
+    tmp_path,
+    mode,
+    label,
+    group,
+    config_factory,
+    *,
+    sparse_value_dtype="auto",
+    precision=PrecisionPolicy.FP32,
+):
     descriptors = [
         FeatureDescriptor(
             code=code,
@@ -79,7 +89,7 @@ def assert_native_graph_assembly(tmp_path, mode, label, group, config_factory):
         grad_accum_steps=1,
         source_assignment_policy="none",
         sparse_ckpt_backend=None,
-        precision=PrecisionPolicy.FP32,
+        precision=precision,
         feature_manifest_dir=str(tmp_path),
         null_index_sentinel=-1,
         source_read_concurrency=1,
@@ -121,10 +131,12 @@ def assert_native_graph_assembly(tmp_path, mode, label, group, config_factory):
         source_factory=STANDARD_SOURCE_FACTORY,
         manifest_source_enabled=True,
         optimizer_enabled=mode == "train",
-        load_optimizer_state=False,
+        load_optimizer_state=mode == "train",
         retention_policy=CheckpointRetentionPolicy(retain_last=1),
         sparse_partition_assignment_spec=PartitionSpec.modulo(),
         key_dtype="int64",
+        precision=args.precision,
+        sparse_value_dtype=sparse_value_dtype,
     )
     definition = NnxModelDefinition.from_initializer(Model)
     execution_plan = TrainingExecutionPlan.replicated()
@@ -269,7 +281,7 @@ def assert_native_graph_assembly(tmp_path, mode, label, group, config_factory):
     )
     assert reader_config.group_id_column == group
     assert set(reader_config.feature_layout.projection) == {"fid_1", "fid_2", label}
-    return args
+    return args, common, result["task_graph"]
 
 
 @pytest.mark.parametrize("mode", ["train", "eval"])
@@ -280,6 +292,42 @@ def test_native_graph_assembly_uses_injected_task_and_source(
     tmp_path, mode, label, group
 ):
     assert_native_graph_assembly(tmp_path, mode, label, group, SimpleNamespace)
+
+
+@pytest.mark.parametrize(
+    ("requested_dtype", "stored_dtype", "cast_policy"),
+    [
+        ("auto", "float16", DTypeCastPolicy.EXACT),
+        ("float32", "float32", DTypeCastPolicy.SAFE),
+    ],
+)
+def test_training_storage_dtype_reaches_worker_and_restore(
+    tmp_path, requested_dtype, stored_dtype, cast_policy
+):
+    _, common, graph = assert_native_graph_assembly(
+        tmp_path,
+        "train",
+        "outcome",
+        "visitor",
+        SimpleNamespace,
+        sparse_value_dtype=requested_dtype,
+        precision=PrecisionPolicy.FP16,
+    )
+    spec = graph.nodes["Embedding_entity"].spmd_config.static_args["spec"]
+    assert spec["value_dtype"] == stored_dtype
+    assert spec["lookup_dtype"] == "float16"
+    worker_counts = {"entity": 1}
+    restore_options = bind_sparse_checkpoint_restore_options(
+        partition_mappings=build_sparse_partition_mappings(worker_counts),
+        worker_counts=worker_counts,
+        assignment_spec=common.sparse_partition_assignment_spec,
+        key_dtype=common.key_dtype,
+        embedding_cast_policy=common.sparse_embedding_cast_policy,
+    )
+    plan = RestorePlan.from_bytes(
+        restore_options["Embedding_entity"][0]["entity_embedding"]
+    )
+    assert plan.embedding_cast_policy is cast_policy
 
 
 def test_training_phase_gates_match_ranking_causal_schedule():

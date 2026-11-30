@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 import pyarrow as pa
 from sparse_embedding.checkpoint import CheckpointSaveMode
 
+from fluxway.common.types.checkpoint import (
+    CheckpointCommitPermit,
+    SaveSession,
+)
+from fluxway.control_plane.checkpointer.component import CheckpointComponentRegistration
 from fluxway.integrations.sparse_embedding.checkpoint import (
     LocalLanceStorageFactory,
     SparseEmbeddingCheckpointComponent,
@@ -38,13 +42,13 @@ async def _retry_arrow_invalid(
 class _RetryingSparseCheckpointComponent(SparseEmbeddingCheckpointComponent):
     """Retry transient Lance manifest reads after a concurrent publication."""
 
-    async def publish_save(self, session) -> None:
-        parent_operation = super().publish_save
-        await _retry_arrow_invalid(lambda: parent_operation(session))
+    async def publish_save(self, session: SaveSession) -> None:
+        publish = super().publish_save
+        await _retry_arrow_invalid(lambda: publish(session))
 
-    async def acknowledge_save(self, permit) -> None:
-        parent_operation = super().acknowledge_save
-        await _retry_arrow_invalid(lambda: parent_operation(permit))
+    async def acknowledge_save(self, permit: CheckpointCommitPermit) -> None:
+        acknowledge = super().acknowledge_save
+        await _retry_arrow_invalid(lambda: acknowledge(permit))
 
 
 def sparse_checkpoint_registration(
@@ -57,46 +61,25 @@ def sparse_checkpoint_registration(
     mode: CheckpointSaveMode,
     initial_mode: CheckpointSaveMode,
     include_page_images: bool = False,
-):
+) -> CheckpointComponentRegistration:
     if backend != "lance":
         raise ValueError(
             f"unsupported sparse checkpoint backend {backend!r}; expected 'lance'"
         )
-    weight_group = None
     if output_path is not None:
-        prefix, separator, weight_group = output_path.partition("/")
-        if (
-            prefix != "sparse"
-            or not separator
-            or not weight_group
-            or "/" in weight_group
-        ):
+        prefix, _, group = output_path.partition("/")
+        if prefix != "sparse" or not group or "/" in group:
             raise ValueError("sparse checkpoint output_path must be sparse/<group>")
-    # Fluxway's current checkpoint component names this field ``output_path``;
-    # older installations used ``weight_group``.  Select by signature so the
-    # application remains compatible while the runtime is upgraded in place.
-    component_kwargs = {
-        "component_id": component_id,
-        "lineage_name": lineage_name,
-        "load_optimizer_state": load_optimizer_state,
-        "mode": mode,
-        "initial_mode": initial_mode,
-        "include_page_images": include_page_images,
-    }
-    parameters = inspect.signature(_RetryingSparseCheckpointComponent).parameters
-    if "output_path" in parameters:
-        component_kwargs["output_path"] = output_path
-    elif "weight_group" in parameters:
-        component_kwargs["weight_group"] = weight_group
-    else:
-        raise TypeError(
-            "SparseEmbeddingCheckpointComponent exposes neither output_path "
-            "nor weight_group"
-        )
-    component = _RetryingSparseCheckpointComponent(
-        LocalLanceStorageFactory(), **component_kwargs
-    )
-    return component.registration()
+    return _RetryingSparseCheckpointComponent(
+        LocalLanceStorageFactory(),
+        component_id=component_id,
+        output_path=output_path,
+        lineage_name=lineage_name,
+        load_optimizer_state=load_optimizer_state,
+        mode=mode,
+        initial_mode=initial_mode,
+        include_page_images=include_page_images,
+    ).registration()
 
 
 __all__ = [

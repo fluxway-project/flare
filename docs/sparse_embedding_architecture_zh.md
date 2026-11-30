@@ -54,6 +54,17 @@ sparse_embedding 拥有 native table、优化器状态、checkpoint fragment、l
 推理权重，不读取训练 refs、optimizer、source cursor 或 controller metadata。
 缺失权重或不兼容 schema 直接报错。
 
+Flare 为训练和推理编码逻辑分区；Fluxway 管理 checkpoint 注册、会话和发布。
+推理按已发布的值 dtype 构造表，并通过 SDK 加载权重。
+
+AE11 和 WHW 训练用 `--sparse-value-dtype {auto,float16,float32}` 选择稀疏权重存储精度。
+默认 `auto` 与 `--precision` 决定的查表输出精度一致。该选项不改变查表输出、
+FP32 梯度累积或优化器状态的精度。
+
+显式选择 `float32` 并恢复优化器状态时，SDK 可以将 checkpoint 中的 FP16 权重拓宽到
+FP32，同时保留优化器状态和分区。实际拓宽后须先保存一个 FULL checkpoint，再继续增量保存。
+其他设置要求 checkpoint 和目标表的存储精度完全一致。
+
 来源调度、padding 有效性和 Reader 联合位置见 [来源适配器](fluxway_source_adapter_zh.md)。
 应用 schema、编译前向、指标和可运行命令见
 [recipe 使用说明](../recipes/README.md)。

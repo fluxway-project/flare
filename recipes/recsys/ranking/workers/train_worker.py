@@ -143,7 +143,7 @@ class RecsysBackboneTrainSPMD:
         self.sparse_groups = tuple(sparse_groups)
         self.side_info_groups = tuple(side_info_groups)
         self.sparse_embedding_dtype = (
-            state_definition.precision_policy.sparse_storage_dtype_name
+            state_definition.precision_policy.sparse_lookup_dtype_name
         )
         self.sparse_gradient_transport_dtype = (
             state_definition.precision_policy.sparse_gradient_transport_dtype_name

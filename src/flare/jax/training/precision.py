@@ -18,7 +18,7 @@ class PrecisionPolicy(str, Enum):
     The policy deliberately has a closed set of values. Mixed precision uses
     temporary low-precision compute views and BF16 gradient transport; durable
     model state, optimizer state, and gradient accumulation remain FP32.
-    Dynamic sparse embeddings expose their storage contract separately.
+    Dynamic sparse embeddings configure their stored weight dtype separately.
     """
 
     FP32 = "fp32"
@@ -69,8 +69,8 @@ class PrecisionPolicy(str, Enum):
         raise ValueError(f"unsupported precision policy: {self!r}")
 
     @property
-    def sparse_storage_dtype_name(self) -> str:
-        """Durable value dtype for dynamic sparse embeddings."""
+    def sparse_lookup_dtype_name(self) -> str:
+        """Value dtype returned by sparse lookup to the model."""
         if self is PrecisionPolicy.FP32:
             return SPARSE_FLOAT32_DTYPE
         if self in (PrecisionPolicy.BF16, PrecisionPolicy.FP16):

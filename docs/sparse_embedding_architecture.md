@@ -65,6 +65,20 @@ and `sparse/`; model-only and sparse inference adapters load the required
 weights without training refs, optimizer state, source cursors or controller
 metadata. Missing assets and incompatible schemas raise errors.
 
+Flare encodes logical restore plans and Fluxway owns checkpoint registration,
+sessions and publication. The inference adapter creates its store using the
+published value dtype.
+
+For AE11 and WHW training, `--sparse-value-dtype {auto,float16,float32}` selects
+the stored weight dtype. `auto` (the default) matches the lookup dtype from
+`--precision`. The option leaves the lookup dtype and FP32 optimizer state
+and gradient accumulation unchanged.
+
+Explicitly selecting `float32` allows the SDK to widen saved FP16 weights
+during training restore with optimizer state. The SDK preserves the checkpoint
+state and requires a FULL save after widening before incremental saves can
+resume. Other settings require an exact dtype match.
+
 Source scheduling, padding validity and coordinated Reader positions are
 specified in the [source adapter](fluxway_source_adapter.md). Application
 schema, compiled forwards, metrics and runnable commands are maintained in

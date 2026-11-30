@@ -9,14 +9,14 @@ import numpy as np
 from fluxway.common.logical_partition_binding import LogicalPartitionBinding
 from fluxway.common.mesh import DeviceMesh
 from fluxway.control_plane.graph.functional import FunctionalGraph, NodeProxy
-from sparse_embedding.checkpoint import PartitionSpec
+from sparse_embedding.checkpoint import DTypeCastPolicy, PartitionSpec
 
 from flare.mesh import (
     SparsePartitionMapping,
     bind_sparse_worker_meshes,
 )
+from flare.runtime.checkpoint.sparse.plans import build_sparse_restore_plans
 from flare.runtime.fluxway.placement import build_affinity_placement
-from flare.runtime.sparse_restore import build_sparse_restore_plans
 from flare.training.execution import OptimizerUpdateWindow
 from recipes.recsys.ranking.schema.sparse_features import parse_sparse_group_name
 
@@ -117,6 +117,7 @@ def bind_sparse_checkpoint_restore_options(
     worker_counts: Mapping[str, int],
     assignment_spec: PartitionSpec,
     key_dtype: str,
+    embedding_cast_policy: DTypeCastPolicy = DTypeCastPolicy.EXACT,
 ) -> Mapping[str, Mapping[int, Mapping[str, bytes]]]:
     if set(partition_mappings) != set(worker_counts):
         raise ValueError(
@@ -126,6 +127,7 @@ def bind_sparse_checkpoint_restore_options(
         partition_mappings=partition_mappings,
         assignment_spec=assignment_spec,
         key_dtype=key_dtype,
+        embedding_cast_policy=embedding_cast_policy,
     )
     bound: dict[str, Mapping[int, Mapping[str, bytes]]] = {}
     for group, mapping in partition_mappings.items():

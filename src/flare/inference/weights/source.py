@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -13,13 +13,12 @@ import orbax.checkpoint as ocp
 from fluxway.common.mesh import DeviceMesh
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
-from sparse_embedding.checkpoint import (
-    PartitionSpec,
-)
+from sparse_embedding import EmbeddingStore
+from sparse_embedding.checkpoint import LocalLanceStorage, PartitionSpec
 
 from flare.mesh import SparsePartitionMapping
-from flare.runtime.sparse_precision import require_key_dtype
-from flare.runtime.sparse_restore import build_sparse_restore_plans
+from flare.runtime.checkpoint.sparse.plans import build_sparse_restore_plans
+from flare.runtime.sparse_precision import require_key_dtype, require_sparse_value_dtype
 
 
 class ModelWeightAdapter(Protocol):
@@ -27,7 +26,11 @@ class ModelWeightAdapter(Protocol):
 
 
 class SparseWeightAdapter(Protocol):
-    def load(self, store: Any, restore_payload: bytes) -> None: ...
+    def load(
+        self, make_store: Callable[[str], EmbeddingStore], restore_payload: bytes
+    ) -> EmbeddingStore:
+        """Construct a store for the published dtype and load its partition."""
+        ...
 
 
 def _validate_sparse_restore_payloads(
@@ -416,17 +419,20 @@ class LanceSparseWeightAdapter:
     weight_path: Path
     asset_evidence: PublishedAssetEvidence
 
-    def load(self, store: Any, restore_payload: bytes) -> None:
-        # pyrefly: ignore[missing-import]
-        from sparse_embedding.checkpoint import LocalLanceStorage
-
+    def load(
+        self, make_store: Callable[[str], EmbeddingStore], restore_payload: bytes
+    ) -> EmbeddingStore:
         if not isinstance(restore_payload, bytes) or not restore_payload:
             raise TypeError("sparse restore requires explicit restore payload")
         self.asset_evidence.verify()
 
         storage = LocalLanceStorage.from_published_weight(self.weight_path)
         try:
+            handle = storage.read_published_weight_handle(self.weight_path)
+            manifest = storage.resolve_checkpoint_manifest(handle)
+            store = make_store(require_sparse_value_dtype(manifest["embedding_dtype"]))
             storage.load_inference_weights(store, restore_payload)
+            return store
         finally:
             storage.close()
 

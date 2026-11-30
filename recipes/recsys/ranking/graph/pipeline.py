@@ -7,12 +7,13 @@ from typing import Any
 
 from fluxway.common.types.checkpoint import CheckpointRetentionPolicy
 from fluxway.control_plane.ingestion import AssignmentPolicy
-from sparse_embedding.checkpoint import PartitionSpec
+from sparse_embedding.checkpoint import DTypeCastPolicy, PartitionSpec
 
 from flare.data.contracts.lineage import LineageConfig
 from flare.data.pipeline.consumption.source.contracts.source import SourceFactory
 from flare.data.schema.feature_catalog import FeatureCatalog, FeatureOutputKind
 from flare.data.schema.feature_layout import build_training_feature_layout
+from flare.jax.training.precision import PrecisionPolicy
 from flare.mesh import bind_sparse_worker_meshes, build_1d_device_mesh
 from flare.runtime.fluxway.resources.resolution import ResourceProfiles
 from flare.runtime.fluxway.source import (
@@ -25,7 +26,11 @@ from flare.runtime.fluxway.workers.reader_contracts import (
     build_reader_source,
 )
 from flare.runtime.fluxway.workers.sparse_input import get_input_spmd_class
-from flare.runtime.sparse_precision import require_key_dtype
+from flare.runtime.sparse_precision import (
+    SparseValueDType,
+    require_key_dtype,
+    require_sparse_value_dtype,
+)
 from recipes.recsys.ranking.resources import resolve_ranking_resource_profiles
 from recipes.recsys.ranking.schema.sparse_features import (
     extract_sparse_groups_and_dimensions,
@@ -60,6 +65,10 @@ class PipelineNodes:
     optimizer_enabled: bool
     sparse_partition_assignment_spec: PartitionSpec
     key_dtype: str
+    precision: PrecisionPolicy
+    sparse_lookup_dtype: str
+    sparse_value_dtype: str
+    sparse_embedding_cast_policy: DTypeCastPolicy
 
 
 @dataclass(frozen=True)
@@ -85,6 +94,8 @@ def build_pipeline_nodes(
     resource_profiles: ResourceProfiles | None = None,
     sparse_partition_assignment_spec: PartitionSpec,
     key_dtype: str,
+    precision: PrecisionPolicy,
+    sparse_value_dtype: SparseValueDType = "auto",
 ) -> PipelineNodes:
     if not isinstance(optimizer_enabled, bool):
         raise TypeError("optimizer_enabled must be bool")
@@ -93,6 +104,18 @@ def build_pipeline_nodes(
     if not isinstance(sparse_partition_assignment_spec, PartitionSpec):
         raise TypeError("sparse_partition_assignment_spec must be a PartitionSpec")
     key_dtype = require_key_dtype(key_dtype)
+    sparse_lookup_dtype = precision.sparse_lookup_dtype_name
+    value_dtype = (
+        sparse_lookup_dtype
+        if sparse_value_dtype == "auto"
+        else require_sparse_value_dtype(sparse_value_dtype)
+    )
+    restore_optimizer = optimizer_enabled and load_optimizer_state
+    sparse_embedding_cast_policy = (
+        DTypeCastPolicy.SAFE
+        if sparse_value_dtype == "float32" and restore_optimizer
+        else DTypeCastPolicy.EXACT
+    )
     if not isinstance(retention_policy, CheckpointRetentionPolicy):
         raise TypeError("retention_policy must be CheckpointRetentionPolicy")
     if resource_profiles is not None and not isinstance(
@@ -225,14 +248,10 @@ def build_pipeline_nodes(
             args.sparse_ckpt_backend,
             args.sparse_max_staleness_steps,
             optimizer_enabled,
-            load_optimizer_state=optimizer_enabled and load_optimizer_state,
+            load_optimizer_state=restore_optimizer,
             sparse_partition_assignment_spec=sparse_partition_assignment_spec,
-            value_dtype=args.precision.sparse_storage_dtype_name,
-            gradient_dtype=args.precision.sparse_gradient_dtype_name,
-            gradient_transport_dtype=args.precision.sparse_gradient_transport_dtype_name,
-            optimizer_dtype=args.precision.sparse_optimizer_dtype_name,
-            key_dtype=key_dtype,
             thread_budget=sparse_thread_budgets.get(name),
+            checkpoint_mode=getattr(args, "sparse_checkpoint_mode", "incremental"),
         )
 
     return PipelineNodes(
@@ -249,6 +268,10 @@ def build_pipeline_nodes(
         optimizer_enabled=optimizer_enabled,
         sparse_partition_assignment_spec=sparse_partition_assignment_spec,
         key_dtype=key_dtype,
+        precision=precision,
+        sparse_lookup_dtype=sparse_lookup_dtype,
+        sparse_value_dtype=value_dtype,
+        sparse_embedding_cast_policy=sparse_embedding_cast_policy,
     )
 
 
@@ -405,10 +428,11 @@ def build_pipeline_inputs(
             gname=base_name,
             spec={
                 "emb_dims": dimensions,
-                "value_dtype": args.precision.sparse_storage_dtype_name,
-                "gradient_dtype": args.precision.sparse_gradient_dtype_name,
-                "gradient_transport_dtype": args.precision.sparse_gradient_transport_dtype_name,
-                "optimizer_dtype": args.precision.sparse_optimizer_dtype_name,
+                "value_dtype": common.sparse_value_dtype,
+                "lookup_dtype": common.sparse_lookup_dtype,
+                "gradient_dtype": common.precision.sparse_gradient_dtype_name,
+                "gradient_transport_dtype": common.precision.sparse_gradient_transport_dtype_name,
+                "optimizer_dtype": common.precision.sparse_optimizer_dtype_name,
                 "grad_accum_steps": args.grad_accum_steps,
                 "sparse_reserve_capacity": args.sparse_reserve_capacity,
                 "sparse_storage_memory_limit_bytes": getattr(
@@ -425,6 +449,33 @@ def build_pipeline_inputs(
                 ),
                 "sparse_storage_entries_per_page": getattr(
                     args, "sparse_storage_entries_per_page", 0
+                ),
+                "sparse_storage_high_watermark": getattr(
+                    args, "sparse_storage_high_watermark", None
+                ),
+                "sparse_storage_low_watermark": getattr(
+                    args, "sparse_storage_low_watermark", None
+                ),
+                "sparse_storage_backpressure_fraction": getattr(
+                    args, "sparse_storage_backpressure_fraction", None
+                ),
+                "sparse_storage_circuit_fraction": getattr(
+                    args, "sparse_storage_circuit_fraction", None
+                ),
+                "sparse_storage_epoch_stall_timeout_ms": getattr(
+                    args, "sparse_storage_epoch_stall_timeout_ms", None
+                ),
+                "sparse_storage_target_capacity_keys": getattr(
+                    args, "sparse_storage_target_capacity_keys", 0
+                ),
+                "sparse_native_batch_keys": getattr(
+                    args, "sparse_native_batch_keys", 0
+                ),
+                "sparse_native_lookup_batch_keys": getattr(
+                    args, "sparse_native_lookup_batch_keys", None
+                ),
+                "sparse_storage_stats_interval_steps": getattr(
+                    args, "sparse_storage_stats_interval_steps", 0
                 ),
                 "weight_source": pretrained_weight_source,
                 "sparse_restore_payload": (

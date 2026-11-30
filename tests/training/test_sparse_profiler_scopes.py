@@ -31,6 +31,7 @@ def test_sparse_native_thread_budget_does_not_read_ray_cpu_allocation(monkeypatc
         spec={
             "emb_dims": [2],
             "value_dtype": "float32",
+            "lookup_dtype": "float32",
             "gradient_dtype": "float32",
             "gradient_transport_dtype": "float32",
             "optimizer_dtype": "float32",

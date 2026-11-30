@@ -1,9 +1,12 @@
+"""Encode logical owner assignments as opaque SDK restore options."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
 
 from sparse_embedding.checkpoint import (
+    DTypeCastPolicy,
     PartitionSpec,
     RestorePlan,
 )
@@ -17,6 +20,7 @@ def build_sparse_restore_plans(
     partition_mappings: Mapping[str, SparsePartitionMapping],
     assignment_spec: PartitionSpec,
     key_dtype: str,
+    embedding_cast_policy: DTypeCastPolicy = DTypeCastPolicy.EXACT,
 ) -> Mapping[str, Mapping[int, bytes]]:
     if not isinstance(partition_mappings, Mapping) or not partition_mappings:
         raise ValueError("partition_mappings must contain at least one sparse group")
@@ -38,6 +42,7 @@ def build_sparse_restore_plans(
                 partition_count=partition_count,
                 partition_id=logical_partition_id,
                 key_dtype=key_dtype,
+                embedding_cast_policy=embedding_cast_policy,
             ).encode()
             for logical_partition_id in range(partition_count)
         }

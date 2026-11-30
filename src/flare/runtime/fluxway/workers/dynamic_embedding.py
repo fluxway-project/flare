@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,7 @@ from flare.runtime.fluxway.workers.base import (
     assigned_worker_cpu_count,
     require_operator_step,
 )
+from flare.runtime.sparse_batch import accumulate_native_batches, lookup_native_batches
 from flare.runtime.sparse_precision import (
     prepare_sparse_native_gradient,
     require_finite_sparse_values,
@@ -29,6 +31,7 @@ from flare.runtime.sparse_precision import (
     require_sparse_optimizer_dtype,
     require_sparse_value_dtype,
 )
+from flare.runtime.sparse_store import SparseStoreConfig
 from flare.training.components.sparse_table.contracts import SparseOptimizerConfig
 from flare.training.execution import OptimizerUpdateWindow
 from fluxway import profiler
@@ -66,46 +69,6 @@ def sparse_partition_resource_strategy(resource_id: str) -> dict[str, Any]:
     }
 
 
-def create_sparse_optimizer(config: SparseOptimizerConfig) -> se.Optimizer:
-    policy_factories = {
-        "constant": se.ConstantLrPolicy,
-        "sqrt_decay": se.SqrtDecayLrPolicy,
-        "log_decay": se.LogDecayLrPolicy,
-        "inverse_decay": se.InverseDecayLrPolicy,
-        "cosine_frequency": lambda: se.CosineFrequencyLrPolicy(
-            min_lr_ratio=config.cosine_min_lr_ratio,
-            max_score=config.cosine_max_score,  # pyrefly: ignore [bad-argument-type]
-        ),
-        "custom_lut": lambda: se.CustomLutLrPolicy(lut=config.custom_lut),
-    }
-    try:
-        dynamic_lr_policy = policy_factories[config.dynamic_lr_policy]()
-    except KeyError as error:
-        raise ValueError(
-            f"unsupported sparse dynamic learning-rate policy "
-            f"{config.dynamic_lr_policy!r}"
-        ) from error
-    optimizer_factories = {
-        "adam": lambda: se.Adam(
-            lr=config.learning_rate,
-            beta1=config.beta1,
-            beta2=config.beta2,
-            eps=config.eps,
-            weight_decay=config.weight_decay,
-            dynamic_lr_policy=dynamic_lr_policy,
-        ),
-        "sgd": lambda: se.Sgd(
-            lr=config.learning_rate,
-            weight_decay=config.weight_decay,
-            dynamic_lr_policy=dynamic_lr_policy,
-        ),
-    }
-    try:
-        return optimizer_factories[config.kind]()
-    except KeyError as error:
-        raise ValueError(f"unsupported sparse optimizer {config.kind!r}") from error
-
-
 def sparse_lookup_async_policy(max_staleness_steps: int) -> AsyncPolicy:
     if max_staleness_steps < 0:
         raise ValueError(
@@ -132,11 +95,6 @@ def sparse_update_async_policy() -> AsyncPolicy:
 
 @requires_worker_process
 class DynamicSparseEmbeddingSPMD:
-    _factory_key_dtype: str | None = None
-    _factory_value_dtype: str | None = None
-    _factory_gradient_dtype: str | None = None
-    _factory_gradient_transport_dtype: str | None = None
-    _factory_optimizer_dtype: str | None = None
     _factory_thread_budget: int | None = None
     _factory_assignment_spec: PartitionSpec | None = None
     _factory_resource_id: str | None = None
@@ -153,6 +111,21 @@ class DynamicSparseEmbeddingSPMD:
         validate_tensor_values: bool = False,
     ):
         self.gname = gname
+        self.native_batch_keys = spec.get("sparse_native_batch_keys", 0)
+        lookup_batch_keys = spec.get("sparse_native_lookup_batch_keys")
+        self.native_lookup_batch_keys = (
+            self.native_batch_keys if lookup_batch_keys is None else lookup_batch_keys
+        )
+        self.storage_stats_interval_steps = spec.get(
+            "sparse_storage_stats_interval_steps", 0
+        )
+        for name in (
+            "native_batch_keys",
+            "native_lookup_batch_keys",
+            "storage_stats_interval_steps",
+        ):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 0:
+                raise ValueError(f"sparse {name} must be a non-negative integer")
         if not isinstance(validate_tensor_values, bool):
             raise TypeError("validate_tensor_values must be bool")
         if execution_tracer is not None:
@@ -174,58 +147,16 @@ class DynamicSparseEmbeddingSPMD:
             )
         register_sparse_partition_resource(resource_id, assignment_spec)
         self.embed_dims = spec["emb_dims"]
-        self.value_dtype = require_sparse_value_dtype(spec["value_dtype"])
+        value_dtype = require_sparse_value_dtype(spec["value_dtype"])
+        self.lookup_dtype = require_sparse_value_dtype(spec["lookup_dtype"])
         self.gradient_dtype = require_sparse_gradient_dtype(spec["gradient_dtype"])
         self.gradient_transport_dtype = require_sparse_gradient_transport_dtype(
             spec["gradient_transport_dtype"]
         )
-        factory_value_dtype = type(self)._factory_value_dtype
-        if factory_value_dtype is not None and self.value_dtype != factory_value_dtype:
-            raise ValueError(
-                f"SparseTable[{self.gname}] value_dtype differs between factory "
-                f"and spec: factory={factory_value_dtype!r} spec={self.value_dtype!r}"
-            )
-        factory_gradient_dtype = type(self)._factory_gradient_dtype
-        if (
-            factory_gradient_dtype is not None
-            and self.gradient_dtype != factory_gradient_dtype
-        ):
-            raise ValueError(
-                f"SparseTable[{self.gname}] gradient_dtype differs between factory "
-                f"and spec: factory={factory_gradient_dtype!r} "
-                f"spec={self.gradient_dtype!r}"
-            )
-        factory_gradient_transport_dtype = type(self)._factory_gradient_transport_dtype
-        if (
-            factory_gradient_transport_dtype is not None
-            and self.gradient_transport_dtype != factory_gradient_transport_dtype
-        ):
-            raise ValueError(
-                f"SparseTable[{self.gname}] gradient_transport_dtype differs between "
-                f"factory and spec: factory={factory_gradient_transport_dtype!r} "
-                f"spec={self.gradient_transport_dtype!r}"
-            )
         self.optimizer_dtype = require_sparse_optimizer_dtype(spec["optimizer_dtype"])
-        factory_optimizer_dtype = type(self)._factory_optimizer_dtype
-        if (
-            factory_optimizer_dtype is not None
-            and self.optimizer_dtype != factory_optimizer_dtype
-        ):
-            raise ValueError(
-                f"SparseTable[{self.gname}] optimizer_dtype differs between factory "
-                f"and spec: factory={factory_optimizer_dtype!r} "
-                f"spec={self.optimizer_dtype!r}"
-            )
         self.LookupOutput = LookupOutput
         self.grad_accum_steps = spec["grad_accum_steps"]
         self.key_dtype = require_key_dtype(spec["key_dtype"])
-        factory_key_dtype = type(self)._factory_key_dtype
-        if factory_key_dtype is not None and self.key_dtype != factory_key_dtype:
-            raise ValueError(
-                f"SparseTable[{self.gname}] key_dtype differs between "
-                f"factory and spec: factory={factory_key_dtype!r} "
-                f"spec={self.key_dtype!r}"
-            )
 
         thread_budget = type(self)._factory_thread_budget
         if thread_budget is None:
@@ -246,34 +177,65 @@ class DynamicSparseEmbeddingSPMD:
                 f"[SparseTable.__init__:{self.gname}] sparse_optimizer must be omitted "
                 "when optimizer_enabled=False"
             )
-        from flare.runtime.sparse_storage import sparse_storage_options
-
-        embedding_config = se.EmbeddingConfig(
-            dims=self.embed_dims,
+        if optimizer_enabled and not isinstance(
+            sparse_optimizer, SparseOptimizerConfig
+        ):
+            raise TypeError(
+                f"[SparseTable.__init__:{self.gname}] sparse_optimizer must be "
+                f"SparseOptimizerConfig when optimizer_enabled=True, got "
+                f"{type(sparse_optimizer)!r}."
+            )
+        store_config = SparseStoreConfig(
+            dims=tuple(self.embed_dims),
             thread_budget=thread_budget,
-            value_dtype=self.value_dtype,
+            key_dtype=self.key_dtype,
             gradient_dtype=self.gradient_dtype,
             optimizer_dtype=self.optimizer_dtype,
-            key_dtype=self.key_dtype,
-            **sparse_storage_options(spec, group=self.gname),
-            enable_optimizer=optimizer_enabled,
+            optimizer=sparse_optimizer,
+            storage={
+                key: value
+                for key, value in spec.items()
+                if key.startswith("sparse_storage_")
+            },
         )
-        store_kwargs: dict[str, Any] = {
-            "embedding_config": embedding_config,
-            "initializer_config": se.Uniform(min_val=-0.01, max_val=0.01),
-            "score_policy": "lfu",
-        }
-        if optimizer_enabled:
-            if not isinstance(sparse_optimizer, SparseOptimizerConfig):
+        sparse_reserve_capacity = int(spec["sparse_reserve_capacity"])
+        if sparse_reserve_capacity < 0:
+            raise ValueError(
+                f"[SparseTable.__init__:{self.gname}] sparse_reserve_capacity must be "
+                f"non-negative, got {sparse_reserve_capacity}."
+            )
+
+        def make_store(dtype: str) -> se.EmbeddingStore:
+            store = store_config.create(dtype, group=self.gname)
+            if sparse_reserve_capacity:
+                for dim in self.embed_dims:
+                    store.reserve(sparse_reserve_capacity, dim)
+            return store
+
+        weight_source = spec.get("weight_source")
+        if weight_source is None:
+            self.store = make_store(value_dtype)
+        else:
+            if not hasattr(weight_source, "sparse"):
                 raise TypeError(
-                    f"[SparseTable.__init__:{self.gname}] sparse_optimizer must be "
-                    f"SparseOptimizerConfig when optimizer_enabled=True, got "
-                    f"{type(sparse_optimizer)!r}."
+                    "sparse weight source must expose a sparse group mapping"
                 )
-            store_kwargs["optimizer_config"] = create_sparse_optimizer(sparse_optimizer)
-        self.store = se.EmbeddingStore(
-            **store_kwargs,
-        )
+            try:
+                sparse_adapter = weight_source.sparse[self.gname]
+            except KeyError as error:
+                raise KeyError(
+                    f"weight source has no sparse adapter for {self.gname!r}"
+                ) from error
+            restore_payload = spec.get("sparse_restore_payload")
+            if not isinstance(restore_payload, bytes) or not restore_payload:
+                raise TypeError(
+                    "sparse worker requires a preselected opaque restore payload"
+                )
+            if optimizer_enabled:
+                raise ValueError("published sparse weights require an inference store")
+            self.store = sparse_adapter.load(make_store, restore_payload)
+            value_dtype = self.store.value_dtype()
+        self._cast_lookup_values = value_dtype != self.lookup_dtype
         if optimizer_enabled:
             required_update_methods = (
                 "lookup_or_insert",
@@ -291,34 +253,6 @@ class DynamicSparseEmbeddingSPMD:
                     f"missing={missing_update_methods!r}; "
                     f"required={required_update_methods!r}"
                 )
-        sparse_reserve_capacity = int(spec["sparse_reserve_capacity"])
-        if sparse_reserve_capacity < 0:
-            raise ValueError(
-                f"[SparseTable.__init__:{self.gname}] sparse_reserve_capacity must be "
-                f"non-negative, got {sparse_reserve_capacity}."
-            )
-        if sparse_reserve_capacity > 0:
-            for dim in self.embed_dims:
-                self.store.reserve(sparse_reserve_capacity, dim)
-
-        weight_source = spec.get("weight_source")
-        if weight_source is not None:
-            if not hasattr(weight_source, "sparse"):
-                raise TypeError(
-                    "sparse weight source must expose a sparse group mapping"
-                )
-            try:
-                sparse_adapter = weight_source.sparse[self.gname]
-            except KeyError as error:
-                raise KeyError(
-                    f"weight source has no sparse adapter for {self.gname!r}"
-                ) from error
-            restore_payload = spec.get("sparse_restore_payload")
-            if not isinstance(restore_payload, bytes) or not restore_payload:
-                raise TypeError(
-                    "sparse worker requires a preselected opaque restore payload"
-                )
-            sparse_adapter.load(self.store, restore_payload)
 
         self._optimizer_enabled = optimizer_enabled
         self._forward_keys_cache: dict[int, dict[int, np.ndarray]] = {}
@@ -327,13 +261,20 @@ class DynamicSparseEmbeddingSPMD:
         self._active_optimizer_step: int | None = None
         self._steps_since_commit = 0
         self._committed_steps = 0
+        if self.storage_stats_interval_steps:
+            self._log_storage_stats("initialized", None)
         if execution_tracer is not None and execution_tracer.include_values:
             self._traced_gradients: dict[int, dict[int, np.ndarray]] = {}
+
+    def _lookup_values(self, values):
+        if self._cast_lookup_values:
+            return values.astype(self.lookup_dtype, copy=False)
+        return values
 
     async def _read_embeddings_for_audit(
         self, keys: np.ndarray, dim: int
     ) -> np.ndarray:
-        expected_dtype = np.dtype(self.value_dtype)
+        expected_dtype = np.dtype(self.lookup_dtype)
         if keys.ndim != 1 or not np.issubdtype(keys.dtype, np.integer):
             raise TypeError(
                 f"[SparseTable.audit:{self.gname}] keys must be a 1-D integer array, "
@@ -346,7 +287,7 @@ class DynamicSparseEmbeddingSPMD:
         )
         backend = get_backend()
         values = backend.from_dlpack(values_capsule).reshape((keys.size, dim))
-        embeddings = np.asarray(backend.to_numpy(values))
+        embeddings = self._lookup_values(np.asarray(backend.to_numpy(values)))
         if np.dtype(embeddings.dtype) != expected_dtype:
             raise TypeError(
                 f"[SparseTable.audit:{self.gname}] lookup dtype mismatch: "
@@ -393,11 +334,18 @@ class DynamicSparseEmbeddingSPMD:
                 boundary=f"SparseTable[{self.gname}].lookup",
             ).reshape(-1)
             self._forward_keys_cache.setdefault(step, {})[dim] = keys
-            dlpack_capsule = prepare_dlpack_input(keys)
-            embed_capsule, _ = await self.store.async_lookup_or_insert(
-                dlpack_capsule, dim
+            embed_tensor = await lookup_native_batches(
+                self.store,
+                keys,
+                dim,
+                getattr(
+                    self,
+                    "native_lookup_batch_keys",
+                    getattr(self, "native_batch_keys", 0),
+                ),
+                backend,
             )
-            embed_tensor = backend.from_dlpack(embed_capsule).reshape((-1, dim))
+            embed_tensor = self._lookup_values(embed_tensor)
 
             tracer = getattr(self, "execution_tracer", None)
             if tracer is not None:
@@ -412,9 +360,9 @@ class DynamicSparseEmbeddingSPMD:
                 )
             if getattr(self, "validate_tensor_values", False):
                 embed_tensor = require_finite_sparse_values(
-                    embed_tensor, self.value_dtype, boundary="sparse_lookup"
+                    embed_tensor, self.lookup_dtype, boundary="sparse_lookup"
                 )
-            if np.dtype(embed_tensor.dtype) != np.dtype(self.value_dtype):
+            if np.dtype(embed_tensor.dtype) != np.dtype(self.lookup_dtype):
                 raise TypeError(
                     "native sparse lookup returned an unexpected value dtype"
                 )
@@ -511,7 +459,6 @@ class DynamicSparseEmbeddingSPMD:
                         native_dtype=self.gradient_dtype,
                         validate_values=getattr(self, "validate_tensor_values", False),
                     )
-                    grad_data = prepare_dlpack_input(native_gradient)
                     # The native store accumulates keyed sums. Replica or
                     # token normalization belongs to an explicit upstream
                     # contract; this path must not infer it from key counts.
@@ -522,9 +469,19 @@ class DynamicSparseEmbeddingSPMD:
                             dim=int(dim),
                             key_count=int(keys.size),
                         ):
-                            await self.store.async_accumulate_gradients(keys, grad_data)
+                            await accumulate_native_batches(
+                                self.store,
+                                keys,
+                                native_gradient,
+                                getattr(self, "native_batch_keys", 0),
+                            )
                     else:
-                        await self.store.async_accumulate_gradients(keys, grad_data)
+                        await accumulate_native_batches(
+                            self.store,
+                            keys,
+                            native_gradient,
+                            getattr(self, "native_batch_keys", 0),
+                        )
 
     async def _commit_optimizer_step(self, step: int, normalization_steps: int) -> None:
         if (
@@ -547,6 +504,25 @@ class DynamicSparseEmbeddingSPMD:
         self._last_committed_step = step
         self._steps_since_commit = 0
         self._committed_steps += 1
+        interval = getattr(self, "storage_stats_interval_steps", 0)
+        if interval and step % interval < normalization_steps:
+            self._log_storage_stats("optimizer_committed", step)
+
+    def _log_storage_stats(self, event: str, step: int | None) -> None:
+        print(
+            "[SparseStorageStats] "
+            + json.dumps(
+                {
+                    "group": self.gname,
+                    "rank": self.rank,
+                    "event": event,
+                    "step": step,
+                    "keys": self.store.total_size(),
+                    **self.store.storage_stats(),
+                }
+            ),
+            flush=True,
+        )
 
     async def update(self, **inputs: Any) -> None:
         if not self._optimizer_enabled:
@@ -725,15 +701,11 @@ def get_sparse_embedding_class(
     ckpt_backend: str | None,
     max_staleness_steps: int,
     optimizer_enabled: bool,
-    key_dtype: str,
     load_optimizer_state: bool = True,
     *,
     sparse_partition_assignment_spec: PartitionSpec,
-    value_dtype: str,
-    gradient_dtype: str,
-    gradient_transport_dtype: str,
-    optimizer_dtype: str,
     thread_budget: int | None = None,
+    checkpoint_mode: str = "incremental",
 ) -> type:
     if not isinstance(optimizer_enabled, bool):
         raise TypeError("optimizer_enabled must be bool")
@@ -741,13 +713,6 @@ def get_sparse_embedding_class(
         raise TypeError("load_optimizer_state must be bool")
     if not isinstance(sparse_partition_assignment_spec, PartitionSpec):
         raise TypeError("sparse_partition_assignment_spec must be a PartitionSpec")
-    key_dtype = require_key_dtype(key_dtype)
-    value_dtype = require_sparse_value_dtype(value_dtype)
-    gradient_dtype = require_sparse_gradient_dtype(gradient_dtype)
-    gradient_transport_dtype = require_sparse_gradient_transport_dtype(
-        gradient_transport_dtype
-    )
-    optimizer_dtype = require_sparse_optimizer_dtype(optimizer_dtype)
     if thread_budget is not None and (
         type(thread_budget) is not int or thread_budget <= 0
     ):
@@ -802,7 +767,7 @@ def get_sparse_embedding_class(
                     output_path=f"sparse/{gname}",
                     backend=ckpt_backend,
                     load_optimizer_state=load_optimizer_state,
-                    mode=CheckpointSaveMode.INCREMENTAL,
+                    mode=CheckpointSaveMode(checkpoint_mode),
                     initial_mode=CheckpointSaveMode.FULL,
                     include_page_images=False,
                 ),
@@ -830,11 +795,6 @@ def get_sparse_embedding_class(
         DynamicSparseEmbeddingSPMD,
         **bind_kwargs,
     )
-    BoundTable._factory_value_dtype = value_dtype
-    BoundTable._factory_key_dtype = key_dtype
-    BoundTable._factory_gradient_dtype = gradient_dtype
-    BoundTable._factory_gradient_transport_dtype = gradient_transport_dtype
-    BoundTable._factory_optimizer_dtype = optimizer_dtype
     BoundTable._factory_thread_budget = thread_budget
     BoundTable._factory_assignment_spec = sparse_partition_assignment_spec
     BoundTable._factory_resource_id = f"{gname}.assignment"
@@ -845,7 +805,6 @@ def get_sparse_embedding_class(
 
 __all__ = [
     "DynamicSparseEmbeddingSPMD",
-    "create_sparse_optimizer",
     "get_sparse_embedding_class",
     "register_sparse_partition_resource",
     "sparse_lookup_async_policy",

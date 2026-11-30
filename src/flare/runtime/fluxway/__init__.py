@@ -16,7 +16,6 @@ from flare.runtime.fluxway.resources import (
 from flare.runtime.fluxway.workers import (
     DynamicSparseEmbeddingSPMD,
     InputSPMD,
-    create_sparse_optimizer,
     get_batch_reader_class,
     get_input_spmd_class,
     get_sparse_embedding_class,
@@ -30,7 +29,6 @@ __all__ = [
     "SparseEmbeddingCheckpointComponent",
     "build_affinity_placement",
     "compact_sparse_checkpoints",
-    "create_sparse_optimizer",
     "get_batch_reader_class",
     "get_input_spmd_class",
     "get_sparse_embedding_class",

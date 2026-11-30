@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from sparse_embedding.checkpoint import SUPPORTED_KEY_DTYPES
@@ -15,6 +15,7 @@ SPARSE_GRADIENT_TRANSPORT_DTYPES = frozenset(
 SPARSE_GRADIENT_DTYPES = frozenset({SPARSE_FLOAT32_DTYPE})
 SPARSE_OPTIMIZER_DTYPES = frozenset({SPARSE_FLOAT32_DTYPE})
 SPARSE_NATIVE_GRADIENT_DTYPE = SPARSE_FLOAT32_DTYPE
+SparseValueDType = Literal["auto", "float16", "float32"]
 
 
 def _require_dtype(value: Any, allowed: frozenset[str], field: str) -> str:
@@ -201,6 +202,7 @@ __all__ = [
     "SPARSE_NATIVE_GRADIENT_DTYPE",
     "SPARSE_OPTIMIZER_DTYPES",
     "SPARSE_VALUE_DTYPES",
+    "SparseValueDType",
     "prepare_sparse_native_gradient",
     "require_finite_sparse_values",
     "require_key_dtype",

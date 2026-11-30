@@ -3,10 +3,13 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
+import sparse_embedding as se
 from fluxway.common.mesh import DeviceMesh
 from sparse_embedding.checkpoint import (
+    LocalLanceStorage,
     PartitionSpec,
     RestorePlan,
+    SparseCheckpoint,
     encode_restore_options,
 )
 
@@ -402,7 +405,47 @@ def test_sparse_adapter_requires_restore_payloads(tmp_path: Path) -> None:
     evidence = PublishedAssetEvidence.capture(tmp_path, tmp_path, None)
     adapter = LanceSparseWeightAdapter(tmp_path, evidence)
     with pytest.raises(TypeError, match="restore payload"):
-        adapter.load(object(), b"")
+        adapter.load(lambda _dtype: pytest.fail("unexpected store construction"), b"")
+
+
+@pytest.mark.parametrize("value_dtype", ["float16", "float32"])
+def test_sparse_adapter_can_build_a_store_from_published_dtype(tmp_path, value_dtype):
+    def create(dtype, *, enable_optimizer):
+        return se.EmbeddingStore(
+            se.EmbeddingConfig(
+                dims=[2], value_dtype=dtype, enable_optimizer=enable_optimizer
+            ),
+            score_policy="lfu",
+        )
+
+    keys = np.array([1], dtype=np.int64)
+    source = create(value_dtype, enable_optimizer=True)
+    source.assign(keys, np.array([[0.5, -2.0]], dtype=value_dtype))
+    storage = LocalLanceStorage(tmp_path / "checkpoint")
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    try:
+        SparseCheckpoint(storage).save_training_checkpoint(
+            source, "embedding", publish_weight_path=weights
+        )
+        adapter = LanceSparseWeightAdapter(
+            weights, PublishedAssetEvidence.capture(weights, weights, None)
+        )
+        plan = RestorePlan.from_partition(
+            PartitionSpec.modulo(), 1, 0, key_dtype="int64"
+        )
+        restored = adapter.load(
+            lambda dtype: create(dtype, enable_optimizer=False), plan.encode()
+        )
+        assert restored.value_dtype() == value_dtype
+        assert not restored.optimizer_enabled()
+        assert restored.total_size() == 1
+        np.testing.assert_array_equal(
+            restored.export_page_images()[0]["values"],
+            source.export_page_images()[0]["values"],
+        )
+    finally:
+        storage.close()
 
 
 def test_bind_inference_weights_generates_restore_payloads(tmp_path: Path) -> None:

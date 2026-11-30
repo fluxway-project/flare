@@ -14,6 +14,62 @@ def make_store(options, dim=4):
     )
 
 
+def test_pressure_options_work_with_native_spill_and_adam(tmp_path):
+    options = sparse_storage_options(
+        {
+            "sparse_storage_memory_limit_bytes": 8 * 1024**2,
+            "sparse_storage_spill_dir": str(tmp_path),
+            "sparse_storage_max_spill_bytes": 256 * 1024**2,
+            "sparse_storage_high_watermark": 0.85,
+            "sparse_storage_low_watermark": 0.60,
+            "sparse_storage_backpressure_fraction": 0.20,
+            "sparse_storage_circuit_fraction": 0.35,
+            "sparse_storage_epoch_stall_timeout_ms": 60000,
+            "sparse_storage_target_capacity_keys": 40000,
+            "sparse_storage_max_pages": 128,
+            "sparse_storage_entries_per_page": 8192,
+        },
+        group="test",
+    )
+    assert options["storage_tuning"].target_capacity_keys == 40000
+    store = make_store(options, dim=128)
+    for start in range(0, 40000, 2000):
+        store.lookup_or_insert(np.arange(start, start + 2000, dtype=np.int64), 128)
+    keys = np.arange(30, dtype=np.int64)
+    store.accumulate_gradients(keys, np.ones((30, 128), dtype=np.float32))
+    store.optimizer_step(1)
+    values, _ = store.lookup(keys, 128)
+    np.testing.assert_allclose(np.from_dlpack(values), -0.1, rtol=1e-5)
+    assert store.storage_stats()["spill_bytes"] > 0
+    assert store.total_size() == 40000
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"backpressure_fraction": 0.35, "circuit_fraction": 0.20},
+        {"circuit_fraction": 0.9, "high_watermark": 0.85},
+        {"low_watermark": 0.9, "high_watermark": 0.85},
+        {"backpressure_fraction": float("nan")},
+        {"epoch_stall_timeout_ms": 0},
+        {"target_capacity_keys": -1},
+    ],
+)
+def test_invalid_storage_pressure_is_rejected_before_creating_directory(
+    tmp_path, overrides
+):
+    directory = tmp_path / "spill"
+    with pytest.raises(ValueError):
+        sparse_storage_options(
+            {
+                "sparse_storage_spill_dir": str(directory),
+                **{f"sparse_storage_{key}": value for key, value in overrides.items()},
+            },
+            group="test",
+        )
+    assert not directory.exists()
+
+
 def test_explicit_page_capacity_allows_growth_past_native_limit():
     limited = make_store(
         {
@@ -94,6 +150,7 @@ def test_spill_preserves_keys_values_and_optimizer_state(tmp_path):
                     "sparse_storage_memory_limit_bytes": 8 * 1024**2,
                     "sparse_storage_max_spill_bytes": 256 * 1024**2,
                     "sparse_storage_spill_dir": str(tmp_path / "restored-spill"),
+                    "sparse_storage_entries_per_page": 8192,
                     "sparse_storage_max_pages": 128,
                 },
                 group="restored",

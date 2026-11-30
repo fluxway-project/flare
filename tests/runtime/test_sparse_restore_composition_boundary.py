@@ -47,7 +47,7 @@ def test_sparse_worker_consumes_composition_bound_restore_bytes() -> None:
     ).read_text(encoding="utf-8")
 
     assert "sparse_partition_assignment_spec" in source
-    restore_source = (ROOT / "src/flare/runtime/sparse_restore.py").read_text(
+    restore_source = (ROOT / "src/flare/runtime/checkpoint/sparse/plans.py").read_text(
         encoding="utf-8"
     )
     assert "RestorePlan.from_partition(" in restore_source

@@ -365,7 +365,8 @@ def test_sparse_embedding_default_path_skips_trace_readback_and_validation(
     owner.world_size = 1
     owner.embed_dims = [4]
     owner.key_dtype = "int64"
-    owner.value_dtype = "float32"
+    owner.lookup_dtype = "float32"
+    owner._cast_lookup_values = False
     owner.gradient_dtype = "float32"
     owner.gradient_transport_dtype = "float32"
     owner.optimizer_dtype = "float32"
