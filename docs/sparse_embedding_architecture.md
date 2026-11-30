@@ -69,7 +69,7 @@ Flare encodes logical restore plans and Fluxway owns checkpoint registration,
 sessions and publication. The inference adapter creates its store using the
 published value dtype.
 
-For AE11 and WHW training, `--sparse-value-dtype {auto,float16,float32}` selects
+For production ranking training, `--sparse-value-dtype {auto,float16,float32}` selects
 the stored weight dtype. `auto` (the default) matches the lookup dtype from
 `--precision`. The option leaves the lookup dtype and FP32 optimizer state
 and gradient accumulation unchanged.

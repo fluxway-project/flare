@@ -57,7 +57,7 @@ sparse_embedding 拥有 native table、优化器状态、checkpoint fragment、l
 Flare 为训练和推理编码逻辑分区；Fluxway 管理 checkpoint 注册、会话和发布。
 推理按已发布的值 dtype 构造表，并通过 SDK 加载权重。
 
-AE11 和 WHW 训练用 `--sparse-value-dtype {auto,float16,float32}` 选择稀疏权重存储精度。
+生产排序训练用 `--sparse-value-dtype {auto,float16,float32}` 选择稀疏权重存储精度。
 默认 `auto` 与 `--precision` 决定的查表输出精度一致。该选项不改变查表输出、
 FP32 梯度累积或优化器状态的精度。
 
